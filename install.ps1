@@ -10,6 +10,7 @@
 & {
   $owner = 'CandyRealDandy'
   $private = "repos/$owner/dotfiles/contents/setup/install.ps1"
+  $minGh = '2.40'
 
   # Set-SessionConfigHome <%APPDATA%> <home folder>: on a fresh machine (no gh login in %APPDATA%\GitHub CLI,
   # no XDG_CONFIG_HOME), XDG_CONFIG_HOME for this window, so gh's login below goes straight into ~/.config/gh,
@@ -50,6 +51,14 @@
     return (($lines -join "`n") + "`n")
   }
 
+  # Test-Winget: whether winget is there; says what to do when it isn't. Checked before the first install:
+  # without it, setup ended there with PowerShell's own "not recognized" error and no word on what to do.
+  function Test-Winget {
+    if (Get-Command winget -ErrorAction SilentlyContinue) { return $true }
+    Write-Host "setup: winget isn't here, so nothing can be installed; get App Installer from the Microsoft Store (or sign out and in once, on a new Windows user), then run this again"
+    return $false
+  }
+
   # Test-WingetDone <exit code>: whether winget succeeded, or said the tool is there already or up to date
   # (winget's own return codes, doc/windows/package-manager/winget/returnCodes.md in microsoft/winget-cli):
   # a tool installed but not on this window's PATH yet is asked for again, and that answer mustn't stop setup.
@@ -64,6 +73,11 @@
     )
   }
 
+  # Get-GhVersion: gh's version ("gh version 2.40.0 (...)"), or $null when it doesn't say.
+  function Get-GhVersion {
+    return ([regex]::Match("$(gh --version)", 'gh version (\d+\.\d+\.\d+)').Groups[1].Value) -as [version]
+  }
+
   # gh's output is read as UTF-8 (Windows PowerShell 5.1 would use the console's old code page), and the
   # console's encoding put back at the end.
   $encoding = [Console]::OutputEncoding
@@ -72,24 +86,39 @@
     Set-SessionConfigHome $env:APPDATA $env:USERPROFILE
 
     if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+      if (-not (Test-Winget)) { return }
       Write-Host "Installing GitHub's command line tool (gh)..."
       winget install --id GitHub.cli --exact --accept-source-agreements --accept-package-agreements
       if (-not (Test-WingetDone $LASTEXITCODE)) { Write-Host "setup: installing gh failed ($LASTEXITCODE)"; return }
       Update-SessionPath
     }
 
-    # No login for the owner yet: log in. That makes the owner gh's active account, so the account that was
-    # active before (a work one, say) is switched back to at once; the owner is used only by its own token.
-    gh auth token --hostname github.com --user $owner *> $null
-    if ($LASTEXITCODE -ne 0) {
+    # Asking for one account's token (gh auth token --user) came with gh 2.40, so an older gh is upgraded first.
+    $ghVersion = Get-GhVersion
+    if ($ghVersion -and $ghVersion -lt [version]$minGh) {
+      if (-not (Test-Winget)) { return }
+      Write-Host "Upgrading gh ($ghVersion)..."
+      winget upgrade --id GitHub.cli --exact --accept-source-agreements --accept-package-agreements
+      Update-SessionPath
+      $ghVersion = Get-GhVersion
+      if ($ghVersion -and $ghVersion -lt [version]$minGh) {
+        Write-Host "setup: gh $ghVersion is too old ($minGh or newer is needed), and winget didn't upgrade it; update it the way it was installed, then run this again"; return
+      }
+    }
+
+    # No login for the owner yet, or its saved login no longer works (gh hands out a revoked token without a word;
+    # only the download shows it): log in, then fetch once more. A login makes the owner gh's active account, so
+    # the account that was active before (a work one, say) is switched back to at once; the owner is used only by
+    # its own token. The first try's reason is kept quiet (6>), as the login that follows answers it.
+    $script = Get-OwnerFile $owner $private 6> $null
+    if ($null -eq $script) {
       $previous = gh api user --jq .login 2>$null
       Write-Host "Log in to GitHub as ${owner}: gh opens the browser."
       gh auth login --hostname github.com --git-protocol ssh --web --scopes admin:public_key --skip-ssh-key
       if ($LASTEXITCODE -ne 0) { Write-Host 'setup: GitHub login failed'; return }
       if ($previous -and $previous -ne $owner) { gh auth switch --hostname github.com --user $previous *> $null }
+      $script = Get-OwnerFile $owner $private
     }
-
-    $script = Get-OwnerFile $owner $private
     if ($null -eq $script) { return }
     Invoke-Expression $script
   } finally {
